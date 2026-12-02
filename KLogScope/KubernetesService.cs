@@ -26,6 +26,10 @@ public record NodeTopMetric(
     public string MemoryPercentDisplay => MemoryPercent.HasValue ? $"{MemoryPercent.Value:0.#}%" : "n/a";
 }
 
+public record DeploymentInfo(string Namespace, string Name, string ReadyReplicas);
+
+public record LoadBalancerServiceInfo(string Namespace, string Name, string ExternalAddress, string Ports);
+
 /// <summary>
 /// Thin wrapper around the official KubernetesClient library.
 /// All operations are async and accept a CancellationToken.
@@ -120,6 +124,57 @@ public class KubernetesService
         return result.Items
             .Select(p => p.Metadata.Name)
             .OrderBy(n => n)
+            .ToList();
+    }
+
+    public async Task<List<DeploymentInfo>> GetDeploymentsAsync(CancellationToken ct = default)
+    {
+        EnsureConnected();
+        var result = await _client!.AppsV1.ListDeploymentForAllNamespacesAsync(cancellationToken: ct);
+        return result.Items
+            .Select(deployment => new DeploymentInfo(
+                deployment.Metadata.NamespaceProperty,
+                deployment.Metadata.Name,
+                $"{deployment.Status?.ReadyReplicas ?? 0}/{deployment.Spec?.Replicas ?? 0}"))
+            .OrderBy(deployment => deployment.Namespace, StringComparer.Ordinal)
+            .ThenBy(deployment => deployment.Name, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    public async Task<List<LoadBalancerServiceInfo>> GetLoadBalancerServicesAsync(CancellationToken ct = default)
+    {
+        EnsureConnected();
+        var result = await _client!.CoreV1.ListServiceForAllNamespacesAsync(cancellationToken: ct);
+        return result.Items
+            .Where(service => string.Equals(service.Spec?.Type, "LoadBalancer", StringComparison.Ordinal))
+            .Select(service =>
+            {
+                var addresses = service.Status?.LoadBalancer?.Ingress?
+                    .Select(ingress => string.IsNullOrWhiteSpace(ingress.Ip) ? ingress.Hostname : ingress.Ip)
+                    .Where(address => !string.IsNullOrWhiteSpace(address))
+                    .OfType<string>()
+                    .ToList() ?? new List<string>();
+                var externalAddress = addresses.Count > 0 ? string.Join(", ", addresses) : "Pending";
+                var ports = service.Spec?.Ports?
+                    .Select(port =>
+                    {
+                        var protocol = string.IsNullOrWhiteSpace(port.Protocol) ? "TCP" : port.Protocol;
+                        var target = port.TargetPort?.ToString() ?? port.Port.ToString(CultureInfo.InvariantCulture);
+                        var nodePort = port.NodePort is > 0
+                            ? $" (NodePort {port.NodePort.Value})"
+                            : "";
+                        return $"{port.Port}/{protocol} -> {target}{nodePort}";
+                    })
+                    .ToList() ?? new List<string>();
+
+                return new LoadBalancerServiceInfo(
+                    service.Metadata.NamespaceProperty,
+                    service.Metadata.Name,
+                    externalAddress,
+                    ports.Count > 0 ? string.Join(", ", ports) : "No ports");
+            })
+            .OrderBy(service => service.Namespace, StringComparer.Ordinal)
+            .ThenBy(service => service.Name, StringComparer.Ordinal)
             .ToList();
     }
 
@@ -262,6 +317,26 @@ public class KubernetesService
         {
             "uncordon",
             nodeName
+        };
+
+        await RunKubectlAsync(kubeconfigPath, contextName, args, ct);
+    }
+
+    public async Task RestartDeploymentAsync(
+        string kubeconfigPath,
+        string contextName,
+        string ns,
+        string deploymentName,
+        CancellationToken ct = default)
+    {
+        var args = new[]
+        {
+            "rollout",
+            "restart",
+            "deployment",
+            deploymentName,
+            "--namespace",
+            ns
         };
 
         await RunKubectlAsync(kubeconfigPath, contextName, args, ct);

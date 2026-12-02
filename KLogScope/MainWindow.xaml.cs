@@ -85,9 +85,13 @@ public partial class MainWindow : Window
     private          List<LogLine>                 _pendingLines = new(256);
     private          int                           _nextDisplayIndex; // how many _allLines have been pushed to _displayLines
     private readonly ObservableCollection<NodeStatsRow> _nodeStats = new();
+    private readonly ObservableCollection<DeploymentInfo> _deployments = new();
+    private readonly ObservableCollection<LoadBalancerServiceInfo> _loadBalancerServices = new();
     private          DispatcherTimer?                   _nodeStatsTimer;
     private          bool                               _isRefreshingNodeStats;
     private          bool                               _isRunningNodeAction;
+    private          bool                               _isRefreshingClusterResources;
+    private          bool                               _isRunningDeploymentAction;
 
     // Flush timer – fires on the UI thread every 150 ms
     private DispatcherTimer? _flushTimer;
@@ -116,7 +120,10 @@ public partial class MainWindow : Window
 
         LogView.ItemsSource = _displayLines;
         NodeStatsGrid.ItemsSource = _nodeStats;
+        DeploymentsGrid.ItemsSource = _deployments;
+        LoadBalancerServicesGrid.ItemsSource = _loadBalancerServices;
         ResetNodeStatsDashboard();
+        ResetClusterResourcesDashboard();
 
         _flushTimer = new DispatcherTimer(
             TimeSpan.FromMilliseconds(150),
@@ -416,6 +423,8 @@ public partial class MainWindow : Window
 
         if (ClusterDashboardTab.IsSelected)
             await RefreshNodeStatsAsync();
+        else if (ClusterResourcesTab.IsSelected)
+            await RefreshClusterResourcesAsync();
 
         SyncNodeStatsTimerState();
     }
@@ -598,6 +607,125 @@ public partial class MainWindow : Window
         NodeStatsGrid.IsEnabled = !_isRefreshingNodeStats && !_isRunningNodeAction;
     }
 
+    private async void RefreshClusterResourcesBtn_Click(object sender, RoutedEventArgs e)
+    {
+        await RefreshClusterResourcesAsync();
+    }
+
+    private async void RestartDeploymentBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: DeploymentInfo deployment })
+            return;
+
+        if (ClusterComboBox.SelectedItem is not ClusterItem cluster)
+        {
+            SetStatus("Select a cluster first.");
+            return;
+        }
+
+        var decision = MessageBox.Show(
+            $"Restart deployment '{deployment.Namespace}/{deployment.Name}'?\n\nIts current pods will be terminated and recreated.",
+            "Confirm deployment restart",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning,
+            MessageBoxResult.No);
+
+        if (decision != MessageBoxResult.Yes || _isRunningDeploymentAction)
+            return;
+
+        _isRunningDeploymentAction = true;
+        UpdateClusterResourceActionState();
+        var restarted = false;
+        try
+        {
+            SetStatus($"Restarting deployment {deployment.Namespace}/{deployment.Name}…");
+            await _k8s.RestartDeploymentAsync(
+                cluster.KubeconfigPath, cluster.ContextName, deployment.Namespace, deployment.Name);
+            SetStatus($"Restart requested for {deployment.Namespace}/{deployment.Name}.");
+            restarted = true;
+        }
+        catch (Exception ex)
+        {
+            ClusterResourcesHintText.Text = $"Failed to restart deployment: {ex.Message}";
+            SetStatus("Failed to restart deployment.");
+        }
+        finally
+        {
+            _isRunningDeploymentAction = false;
+            UpdateClusterResourceActionState();
+        }
+
+        if (restarted)
+            await RefreshClusterResourcesAsync();
+    }
+
+    private async Task RefreshClusterResourcesAsync()
+    {
+        if (_isRefreshingClusterResources || _isRunningDeploymentAction)
+            return;
+
+        if (ClusterComboBox.SelectedItem is not ClusterItem cluster)
+        {
+            ClusterResourcesHintText.Text = "Select a cluster to load deployments and LoadBalancer services.";
+            SetStatus("Select a cluster first.");
+            return;
+        }
+
+        _isRefreshingClusterResources = true;
+        UpdateClusterResourceActionState();
+        try
+        {
+            SetStatus("Loading deployments and LoadBalancer services…");
+            var deployments = await _k8s.GetDeploymentsAsync();
+            var services = await _k8s.GetLoadBalancerServicesAsync();
+            if (ClusterComboBox.SelectedItem is not ClusterItem currentCluster || currentCluster != cluster)
+                return;
+
+            _deployments.Clear();
+            foreach (var deployment in deployments)
+                _deployments.Add(deployment);
+
+            _loadBalancerServices.Clear();
+            foreach (var service in services)
+                _loadBalancerServices.Add(service);
+
+            ClusterResourcesUpdatedText.Text = $"Last updated: {DateTime.Now:yyyy-MM-dd HH:mm:ss}";
+            ClusterResourcesHintText.Text =
+                services.Count == 0
+                    ? $"Loaded {deployments.Count} deployment(s) from {cluster.ContextName}. No LoadBalancer services found."
+                    : $"Loaded {deployments.Count} deployment(s) and {services.Count} LoadBalancer service(s) from {cluster.ContextName}.";
+            SetStatus("Cluster resources loaded.");
+        }
+        catch (Exception ex)
+        {
+            ClusterResourcesHintText.Text = $"Failed to load cluster resources: {ex.Message}";
+            SetStatus("Failed to load cluster resources.");
+        }
+        finally
+        {
+            _isRefreshingClusterResources = false;
+            UpdateClusterResourceActionState();
+        }
+    }
+
+    private void ResetClusterResourcesDashboard()
+    {
+        _deployments.Clear();
+        _loadBalancerServices.Clear();
+        ClusterResourcesUpdatedText.Text = "Last updated: never";
+        ClusterResourcesHintText.Text =
+            "Select a cluster, then refresh deployments and LoadBalancer services.";
+        UpdateClusterResourceActionState();
+    }
+
+    private void UpdateClusterResourceActionState()
+    {
+        var isEnabled = !_isRefreshingClusterResources && !_isRunningDeploymentAction;
+        RefreshClusterResourcesBtn.IsEnabled = isEnabled;
+        DeploymentsGrid.IsEnabled = isEnabled;
+        LoadBalancerServicesGrid.IsEnabled = isEnabled;
+    }
+
     // ─── Navigation: cluster → namespace → pod → container ──────────────────
 
     private async void ClusterComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -608,6 +736,7 @@ public partial class MainWindow : Window
         StopStream();
         ClearLogs();
         ResetNodeStatsDashboard();
+        ResetClusterResourcesDashboard();
         NamespaceList.Items.Clear();
         PodList.Items.Clear();
         ContainerList.Items.Clear();
@@ -631,6 +760,8 @@ public partial class MainWindow : Window
 
             if (ClusterDashboardTab.IsSelected)
                 await RefreshNodeStatsAsync();
+            else if (ClusterResourcesTab.IsSelected)
+                await RefreshClusterResourcesAsync();
         }
         catch (Exception ex)
         {

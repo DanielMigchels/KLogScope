@@ -15,6 +15,9 @@ Download the latest release from the [Releases](https://github.com/DanielMigchel
 - Windows 10 / 11 (x64)
 - [.NET 10 Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) (or use the self-contained release build)
 - Access to a Kubernetes cluster (via kubeconfig)
+- `kubectl` on `PATH` to restart deployments or drain/uncordon nodes
+
+The **Deployments & Services** workspace lists deployments across namespaces and lets you request a rolling restart. Its **LoadBalancer Services** view shows each service's external address and service-port-to-target-port mapping, including NodePorts. Clusters using MetalLB typically show their assigned address in this list; an address displays as **Pending** until one is assigned.
 
 ## Settings
 
