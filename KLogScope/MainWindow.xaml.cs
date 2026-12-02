@@ -346,16 +346,16 @@ public partial class MainWindow : Window
         if (sender is not FrameworkElement { DataContext: NodeStatsRow selectedNode })
             return;
 
-        if (ClusterComboBox.SelectedItem is not ClusterItem cluster)
+        if (ClusterComboBox.SelectedItem is not ClusterItem)
         {
             SetStatus("Select a cluster first.");
             return;
         }
 
-        await DrainNodeAsync(selectedNode, cluster);
+        await DrainNodeAsync(selectedNode);
     }
 
-    private async Task DrainNodeAsync(NodeStatsRow selectedNode, ClusterItem cluster)
+    private async Task DrainNodeAsync(NodeStatsRow selectedNode)
     {
         if (selectedNode.IsSchedulingDisabled == true)
         {
@@ -364,7 +364,7 @@ public partial class MainWindow : Window
         }
 
         var decision = MessageBox.Show(
-            $"Drain node '{selectedNode.Name}'?\n\nThis will evict workloads and mark the node unschedulable.",
+            $"Drain node '{selectedNode.Name}'?\n\nThis marks the node unschedulable and evicts workloads, including unmanaged pods. EmptyDir data will be lost. DaemonSet and mirror pods are ignored.",
             "Confirm drain node",
             MessageBoxButton.YesNo,
             MessageBoxImage.Warning,
@@ -374,7 +374,7 @@ public partial class MainWindow : Window
             return;
 
         await RunNodeActionAsync(
-            async ct => await _k8s.DrainNodeAsync(cluster.KubeconfigPath, cluster.ContextName, selectedNode.Name, ct),
+            async ct => await _k8s.DrainNodeAsync(selectedNode.Name, ct),
             $"Draining node {selectedNode.Name}…",
             $"Node {selectedNode.Name} drained.",
             "Failed to drain node.",
@@ -386,16 +386,16 @@ public partial class MainWindow : Window
         if (sender is not FrameworkElement { DataContext: NodeStatsRow selectedNode })
             return;
 
-        if (ClusterComboBox.SelectedItem is not ClusterItem cluster)
+        if (ClusterComboBox.SelectedItem is not ClusterItem)
         {
             SetStatus("Select a cluster first.");
             return;
         }
 
-        await UncordonNodeAsync(selectedNode, cluster);
+        await UncordonNodeAsync(selectedNode);
     }
 
-    private async Task UncordonNodeAsync(NodeStatsRow selectedNode, ClusterItem cluster)
+    private async Task UncordonNodeAsync(NodeStatsRow selectedNode)
     {
         if (selectedNode.IsSchedulingDisabled == false)
         {
@@ -404,7 +404,7 @@ public partial class MainWindow : Window
         }
 
         await RunNodeActionAsync(
-            async ct => await _k8s.UncordonNodeAsync(cluster.KubeconfigPath, cluster.ContextName, selectedNode.Name, ct),
+            async ct => await _k8s.UncordonNodeAsync(selectedNode.Name, ct),
             $"Uncordoning node {selectedNode.Name}…",
             $"Node {selectedNode.Name} uncordoned.",
             "Failed to uncordon node.",
@@ -466,8 +466,9 @@ public partial class MainWindow : Window
         try
         {
             SetStatus("Loading node metrics…");
-            var metrics = await _k8s.GetTopNodesAsync(cluster.KubeconfigPath, cluster.ContextName);
-            var schedulingStates = await _k8s.GetNodeSchedulingStatesAsync(cluster.KubeconfigPath, cluster.ContextName);
+            var (metrics, schedulingStates) = await _k8s.GetNodeStatsAsync();
+            if (ClusterComboBox.SelectedItem is not ClusterItem currentCluster || currentCluster != cluster)
+                return;
             Dictionary<string, int>? runningPodCounts = null;
             string? podCountWarning = null;
 
@@ -480,18 +481,20 @@ public partial class MainWindow : Window
                 podCountWarning = ex.Message;
             }
 
+            if (ClusterComboBox.SelectedItem is not ClusterItem selectedCluster || selectedCluster != cluster)
+                return;
+
             _nodeStats.Clear();
             foreach (var metric in metrics)
             {
                 schedulingStates.TryGetValue(metric.Name, out var isSchedulingDisabled);
-                var runningPodCount = 0;
-                var hasPodCount = runningPodCounts is not null && runningPodCounts.TryGetValue(metric.Name, out runningPodCount);
+                var runningPodCount = runningPodCounts?.GetValueOrDefault(metric.Name);
 
                 _nodeStats.Add(new NodeStatsRow
                 {
                     Name = metric.Name,
                     IsSchedulingDisabled = schedulingStates.ContainsKey(metric.Name) ? isSchedulingDisabled : null,
-                    RunningPodCount = hasPodCount ? runningPodCount : null,
+                    RunningPodCount = runningPodCount,
                     CpuCores = metric.CpuCores,
                     CpuPercentDisplay = metric.CpuPercentDisplay,
                     MemoryBytes = metric.MemoryBytes,
@@ -513,8 +516,11 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            NodeStatsHintText.Text = $"Failed to load node metrics: {ex.Message}";
-            SetStatus("Failed to load node metrics.");
+            if (ClusterComboBox.SelectedItem is ClusterItem currentCluster && currentCluster == cluster)
+            {
+                NodeStatsHintText.Text = $"Failed to load node metrics: {ex.Message}";
+                SetStatus("Failed to load node metrics.");
+            }
             UpdateNodeActionState();
         }
         finally
@@ -522,6 +528,9 @@ public partial class MainWindow : Window
             RefreshNodeStatsBtn.IsEnabled = true;
             _isRefreshingNodeStats = false;
             UpdateNodeActionState();
+            if (ClusterDashboardTab.IsSelected &&
+                ClusterComboBox.SelectedItem is ClusterItem currentCluster && currentCluster != cluster)
+                await RefreshNodeStatsAsync();
         }
     }
 
@@ -572,6 +581,8 @@ public partial class MainWindow : Window
             return;
 
         _isRunningNodeAction = true;
+        ClusterComboBox.IsEnabled = false;
+        ManageKubeconfigsBtn.IsEnabled = false;
         UpdateNodeActionState();
 
         try
@@ -586,12 +597,16 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            NodeStatsHintText.Text = ex.Message;
+            _nodeStats.Clear();
+            await RefreshNodeStatsAsync();
+            NodeStatsHintText.Text = $"{ex.Message} The node state may have changed; refresh to check.";
             SetStatus(failureStatus);
         }
         finally
         {
             _isRunningNodeAction = false;
+            ClusterComboBox.IsEnabled = true;
+            ManageKubeconfigsBtn.IsEnabled = true;
             UpdateNodeActionState();
         }
     }

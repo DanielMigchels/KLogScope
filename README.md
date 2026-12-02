@@ -15,9 +15,11 @@ Download the latest release from the [Releases](https://github.com/DanielMigchel
 - Windows 10 / 11 (x64)
 - [.NET 10 Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) (or use the self-contained release build)
 - Access to a Kubernetes cluster (via kubeconfig)
-- `kubectl` on `PATH` to restart deployments or drain/uncordon nodes
+- `kubectl` on `PATH` to restart deployments or use the pod shell
 
 The **Deployments & Services** workspace lists deployments across namespaces and lets you request a rolling restart. Its **LoadBalancer Services** view shows each service's external address and service-port-to-target-port mapping, including NodePorts. Clusters using MetalLB typically show their assigned address in this list; an address displays as **Pending** until one is assigned.
+
+The **Cluster Dashboard** uses the Kubernetes API directly. Node CPU and memory usage requires metrics-server and permissions to read node metrics and nodes. Drain marks the node unschedulable and evicts pods using the eviction API, respecting disruption budgets; it ignores DaemonSet and mirror pods but includes unmanaged pods and pods with emptyDir data. An unsuccessful drain can leave the node cordoned or partially drained.
 
 ## Settings
 

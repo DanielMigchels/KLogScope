@@ -1,8 +1,10 @@
 using System.IO;
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
 using System.Text;
 using k8s;
+using k8s.Autorest;
 using k8s.KubeConfigModels;
 using k8s.Models;
 
@@ -37,6 +39,10 @@ public record LoadBalancerServiceInfo(string Namespace, string Name, string Exte
 public class KubernetesService
 {
     private IKubernetes? _client;
+
+    public KubernetesService() { }
+
+    internal KubernetesService(IKubernetes client) => _client = client;
 
     public bool IsConnected => _client != null;
 
@@ -225,101 +231,153 @@ public class KubernetesService
             cancellationToken: ct);
     }
 
-    public async Task<List<NodeTopMetric>> GetTopNodesAsync(
-        string kubeconfigPath,
-        string contextName,
+    public async Task<(List<NodeTopMetric> Metrics, Dictionary<string, bool> SchedulingStates)> GetNodeStatsAsync(
         CancellationToken ct = default)
     {
-        var psi = new ProcessStartInfo
+        EnsureConnected();
+        var client = _client!;
+        var nodes = await client.CoreV1.ListNodeAsync(cancellationToken: ct);
+        var metrics = await client.CustomObjects.ListClusterCustomObjectAsync<NodeMetricsList>(
+            "metrics.k8s.io", "v1beta1", "nodes", cancellationToken: ct);
+        var nodesByName = nodes.Items.ToDictionary(node => node.Metadata.Name, StringComparer.Ordinal);
+        var schedulingStates = nodes.Items.ToDictionary(
+            node => node.Metadata.Name, node => node.Spec?.Unschedulable == true, StringComparer.Ordinal);
+
+        var results = new List<NodeTopMetric>();
+        foreach (var metric in metrics.Items)
         {
-            FileName = "kubectl",
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true
-        };
+            if (!metric.Usage.TryGetValue("cpu", out var cpu) ||
+                !metric.Usage.TryGetValue("memory", out var memory))
+                throw new InvalidDataException($"Missing CPU or memory metrics for node {metric.Metadata.Name}.");
 
-        psi.ArgumentList.Add("--kubeconfig");
-        psi.ArgumentList.Add(kubeconfigPath);
-        psi.ArgumentList.Add("--context");
-        psi.ArgumentList.Add(contextName);
-        psi.ArgumentList.Add("top");
-        psi.ArgumentList.Add("nodes");
-        psi.ArgumentList.Add("--no-headers");
-
-        using var process = new Process { StartInfo = psi };
-
-        if (!process.Start())
-            throw new InvalidOperationException("Failed to start kubectl process.");
-
-        var stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
-        var stderrTask = process.StandardError.ReadToEndAsync(ct);
-
-        await process.WaitForExitAsync(ct);
-
-        var stdout = await stdoutTask;
-        var stderr = await stderrTask;
-
-        if (process.ExitCode != 0)
-        {
-            var reason = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
-            throw new InvalidOperationException(string.IsNullOrWhiteSpace(reason)
-                ? $"kubectl exited with code {process.ExitCode}."
-                : reason.Trim());
+            nodesByName.TryGetValue(metric.Metadata.Name, out var node);
+            var allocatable = node?.Status?.Allocatable;
+            ResourceQuantity? cpuCapacity = null;
+            ResourceQuantity? memoryCapacity = null;
+            allocatable?.TryGetValue("cpu", out cpuCapacity);
+            allocatable?.TryGetValue("memory", out memoryCapacity);
+            var cpuCores = cpu.ToDecimal();
+            var memoryBytes = memory.ToDecimal();
+            results.Add(new NodeTopMetric(
+                metric.Metadata.Name,
+                $"{decimal.Ceiling(cpuCores * 1000):0}m",
+                Percentage(cpuCores, cpuCapacity),
+                $"{decimal.Floor(memoryBytes / (1024 * 1024)):0}Mi",
+                Percentage(memoryBytes, memoryCapacity)));
         }
 
-        return ParseTopNodes(stdout);
+        return (results.OrderBy(metric => metric.Name, StringComparer.Ordinal).ToList(), schedulingStates);
     }
 
-    public async Task<Dictionary<string, bool>> GetNodeSchedulingStatesAsync(
-        string kubeconfigPath,
-        string contextName,
-        CancellationToken ct = default)
+    private static double? Percentage(decimal usage, ResourceQuantity? capacity)
     {
-        var args = new[]
-        {
-            "get",
-            "nodes",
-            "-o",
-            "custom-columns=NAME:.metadata.name,UNSCHEDULABLE:.spec.unschedulable",
-            "--no-headers"
-        };
-
-        var output = await RunKubectlCaptureOutputAsync(kubeconfigPath, contextName, args, ct);
-        return ParseNodeSchedulingStates(output);
+        if (capacity is null || capacity.ToDecimal() <= 0)
+            return null;
+        return (double)decimal.Floor(usage * 100 / capacity.ToDecimal());
     }
 
-    public async Task DrainNodeAsync(
-        string kubeconfigPath,
-        string contextName,
-        string nodeName,
-        CancellationToken ct = default)
+    public async Task DrainNodeAsync(string nodeName, CancellationToken ct = default)
     {
-        var args = new[]
-        {
-            "drain",
-            nodeName,
-            "--ignore-daemonsets",
-            "--delete-emptydir-data",
-            "--force"
-        };
+        EnsureConnected();
+        var client = _client!;
+        await SetNodeSchedulingAsync(client, nodeName, true, ct);
+        var pods = await client.CoreV1.ListPodForAllNamespacesAsync(
+            fieldSelector: $"spec.nodeName={nodeName}", cancellationToken: ct);
+        var toEvict = new List<V1Pod>();
 
-        await RunKubectlAsync(kubeconfigPath, contextName, args, ct);
+        foreach (var pod in pods.Items)
+        {
+            if (pod.Metadata.Annotations?.ContainsKey("kubernetes.io/config.mirror") == true)
+                continue;
+
+            var daemonSet = pod.Metadata.OwnerReferences?.FirstOrDefault(owner =>
+                owner.Controller == true && owner.Kind == "DaemonSet");
+            if (daemonSet != null && pod.Status?.Phase is not ("Succeeded" or "Failed"))
+            {
+                try
+                {
+                    await client.AppsV1.ReadNamespacedDaemonSetAsync(
+                        daemonSet.Name, pod.Metadata.NamespaceProperty, cancellationToken: ct);
+                    continue;
+                }
+                catch (HttpOperationException ex) when (ex.Response?.StatusCode == HttpStatusCode.NotFound)
+                {
+                    // --force allows pods whose controller no longer exists.
+                }
+            }
+
+            if (string.IsNullOrEmpty(pod.Metadata.Uid))
+                throw new InvalidDataException($"Pod {pod.Metadata.NamespaceProperty}/{pod.Metadata.Name} has no UID.");
+            toEvict.Add(pod);
+        }
+
+        foreach (var pod in toEvict)
+        {
+            if (pod.Metadata.DeletionTimestamp != null)
+                continue;
+
+            var eviction = new V1Eviction
+            {
+                ApiVersion = "policy/v1",
+                Kind = "Eviction",
+                Metadata = new V1ObjectMeta { Name = pod.Metadata.Name, NamespaceProperty = pod.Metadata.NamespaceProperty },
+                DeleteOptions = new V1DeleteOptions
+                {
+                    Preconditions = new V1Preconditions { Uid = pod.Metadata.Uid }
+                }
+            };
+            while (true)
+            {
+                try
+                {
+                    await client.CoreV1.CreateNamespacedPodEvictionAsync(
+                        eviction, pod.Metadata.Name, pod.Metadata.NamespaceProperty, cancellationToken: ct);
+                    break;
+                }
+                catch (HttpOperationException ex) when (ex.Response?.StatusCode == HttpStatusCode.NotFound)
+                {
+                    break;
+                }
+                catch (HttpOperationException ex) when (ex.Response?.StatusCode == HttpStatusCode.TooManyRequests)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(5), ct);
+                }
+            }
+        }
+
+        foreach (var pod in toEvict)
+        {
+            while (true)
+            {
+                try
+                {
+                    var current = await client.CoreV1.ReadNamespacedPodAsync(
+                        pod.Metadata.Name, pod.Metadata.NamespaceProperty, cancellationToken: ct);
+                    if (current.Metadata.Uid != pod.Metadata.Uid)
+                        break;
+                }
+                catch (HttpOperationException ex) when (ex.Response?.StatusCode == HttpStatusCode.NotFound)
+                {
+                    break;
+                }
+                await Task.Delay(TimeSpan.FromSeconds(1), ct);
+            }
+        }
     }
 
-    public async Task UncordonNodeAsync(
-        string kubeconfigPath,
-        string contextName,
-        string nodeName,
-        CancellationToken ct = default)
+    public async Task UncordonNodeAsync(string nodeName, CancellationToken ct = default)
     {
-        var args = new[]
-        {
-            "uncordon",
-            nodeName
-        };
+        EnsureConnected();
+        await SetNodeSchedulingAsync(_client!, nodeName, false, ct);
+    }
 
-        await RunKubectlAsync(kubeconfigPath, contextName, args, ct);
+    private static async Task SetNodeSchedulingAsync(
+        IKubernetes client, string nodeName, bool unschedulable, CancellationToken ct)
+    {
+        var patch = new V1Patch(
+            $"{{\"spec\":{{\"unschedulable\":{unschedulable.ToString().ToLowerInvariant()}}}}}",
+            V1Patch.PatchType.MergePatch);
+        await client.CoreV1.PatchNodeAsync(patch, nodeName, cancellationToken: ct);
     }
 
     public async Task RestartDeploymentAsync(
@@ -385,107 +443,6 @@ public class KubernetesService
                 ? $"kubectl exited with code {process.ExitCode}."
                 : reason.Trim());
         }
-    }
-
-    private static async Task<string> RunKubectlCaptureOutputAsync(
-        string kubeconfigPath,
-        string contextName,
-        IEnumerable<string> kubectlArgs,
-        CancellationToken ct)
-    {
-        var psi = new ProcessStartInfo
-        {
-            FileName = "kubectl",
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true
-        };
-
-        psi.ArgumentList.Add("--kubeconfig");
-        psi.ArgumentList.Add(kubeconfigPath);
-        psi.ArgumentList.Add("--context");
-        psi.ArgumentList.Add(contextName);
-
-        foreach (var arg in kubectlArgs)
-            psi.ArgumentList.Add(arg);
-
-        using var process = new Process { StartInfo = psi };
-
-        if (!process.Start())
-            throw new InvalidOperationException("Failed to start kubectl process.");
-
-        var stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
-        var stderrTask = process.StandardError.ReadToEndAsync(ct);
-
-        await process.WaitForExitAsync(ct);
-
-        var stdout = await stdoutTask;
-        var stderr = await stderrTask;
-
-        if (process.ExitCode != 0)
-        {
-            var reason = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
-            throw new InvalidOperationException(string.IsNullOrWhiteSpace(reason)
-                ? $"kubectl exited with code {process.ExitCode}."
-                : reason.Trim());
-        }
-
-        return stdout;
-    }
-
-    private static List<NodeTopMetric> ParseTopNodes(string stdout)
-    {
-        var results = new List<NodeTopMetric>();
-        if (string.IsNullOrWhiteSpace(stdout))
-            return results;
-
-        foreach (var rawLine in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            var line = rawLine.Replace("\r", string.Empty);
-            var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length < 5)
-                continue;
-
-            results.Add(new NodeTopMetric(
-                parts[0],
-                parts[1],
-                ParsePercent(parts[2]),
-                parts[3],
-                ParsePercent(parts[4])));
-        }
-
-        return results.OrderBy(n => n.Name).ToList();
-    }
-
-    private static double? ParsePercent(string raw)
-    {
-        var value = raw.Trim().TrimEnd('%');
-        return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed)
-            ? parsed
-            : null;
-    }
-
-    private static Dictionary<string, bool> ParseNodeSchedulingStates(string stdout)
-    {
-        var result = new Dictionary<string, bool>(StringComparer.Ordinal);
-        if (string.IsNullOrWhiteSpace(stdout))
-            return result;
-
-        foreach (var rawLine in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            var line = rawLine.Replace("\r", string.Empty);
-            var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length == 0)
-                continue;
-
-            var nodeName = parts[0];
-            var unschedulableRaw = parts.Length > 1 ? parts[1] : string.Empty;
-            var isSchedulingDisabled = string.Equals(unschedulableRaw, "true", StringComparison.OrdinalIgnoreCase);
-            result[nodeName] = isSchedulingDisabled;
-        }
-
-        return result;
     }
 
     private void EnsureConnected()
