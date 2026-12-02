@@ -1,6 +1,5 @@
 ﻿using System.Collections.ObjectModel;
 using System.ComponentModel;
-using System.Diagnostics;
 using System.IO;
 using System.Windows.Input;
 using System.Windows;
@@ -74,7 +73,7 @@ public partial class MainWindow : Window
     private          AppSettings               _settings    = new();
     private          CancellationTokenSource?  _streamCts;
     private          bool                      _paused;
-    private          Process?                  _podShellProcess;
+    private          PodShellSession?          _podShellSession;
     private          CancellationTokenSource?  _podShellCts;
     private          int                       _podTerminalInputStart;
 
@@ -639,7 +638,7 @@ public partial class MainWindow : Window
         }
 
         var decision = MessageBox.Show(
-            $"Restart deployment '{deployment.Namespace}/{deployment.Name}'?\n\nIts current pods will be terminated and recreated.",
+            $"Restart deployment '{deployment.Namespace}/{deployment.Name}' in cluster '{cluster.ContextName}'?\n\nIts current pods will be terminated and recreated.",
             "Confirm deployment restart",
             MessageBoxButton.YesNo,
             MessageBoxImage.Warning,
@@ -654,8 +653,7 @@ public partial class MainWindow : Window
         try
         {
             SetStatus($"Restarting deployment {deployment.Namespace}/{deployment.Name}…");
-            await _k8s.RestartDeploymentAsync(
-                cluster.KubeconfigPath, cluster.ContextName, deployment.Namespace, deployment.Name);
+            await _k8s.RestartDeploymentAsync(deployment.Namespace, deployment.Name);
             SetStatus($"Restart requested for {deployment.Namespace}/{deployment.Name}.");
             restarted = true;
         }
@@ -1165,13 +1163,13 @@ public partial class MainWindow : Window
 
     private async void RunPodShellBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (_podShellProcess is { HasExited: false })
+        if (_podShellCts is not null)
         {
-            SetStatus("Pod shell session already connected.");
+            SetStatus("Pod shell session is already connected or connecting.");
             return;
         }
 
-        if (ClusterComboBox.SelectedItem is not ClusterItem cluster)
+        if (ClusterComboBox.SelectedItem is not ClusterItem)
         {
             SetStatus("Select a cluster first.");
             return;
@@ -1193,67 +1191,57 @@ public partial class MainWindow : Window
         }
 
         var shellPath = (PodShellComboBox.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "/bin/sh";
-        var psi = BuildInteractivePodShellStartInfo(cluster, ns, pod, container, shellPath);
-        var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
-
-        try
-        {
-            if (!process.Start())
-            {
-                SetStatus("Failed to start kubectl exec.");
-                return;
-            }
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(
-                $"Could not start kubectl. Ensure kubectl is installed and available in PATH.\n\n{ex.Message}",
-                "kubectl not available",
-                MessageBoxButton.OK,
-                MessageBoxImage.Error);
-            return;
-        }
-
-        _podShellProcess = process;
-        _podShellCts = new CancellationTokenSource();
-        process.StandardInput.NewLine = "\n";
-
+        var cts = new CancellationTokenSource();
+        _podShellCts = cts;
         RunShellBtn.IsEnabled = false;
         StopShellBtn.IsEnabled = true;
-        PodTerminalBox.IsReadOnly = false;
-        PodTerminalBox.Focus();
-
-        AppendPodTerminalText($"Connected: {ns}/{pod}/{container}  ({shellPath})" + Environment.NewLine);
-        SetStatus($"Connected pod shell to {pod}/{container}.");
-
-        _ = Task.Run(() => PumpPodShellOutputAsync(process.StandardOutput, _podShellCts.Token));
-        _ = Task.Run(() => PumpPodShellOutputAsync(process.StandardError, _podShellCts.Token));
-
+        PodShellSession? session = null;
         try
         {
-            await process.WaitForExitAsync();
-            AppendPodTerminalText(Environment.NewLine + $"[session ended: exit {process.ExitCode}]" + Environment.NewLine);
-            SetStatus($"Pod shell disconnected (exit {process.ExitCode}).");
+            SetStatus($"Connecting pod shell to {pod}/{container}…");
+            session = await _k8s.OpenPodShellAsync(ns, pod, container, shellPath, cts.Token);
+            cts.Token.ThrowIfCancellationRequested();
+            _podShellSession = session;
+            PodTerminalBox.IsReadOnly = false;
+            PodTerminalBox.Focus();
+            AppendPodTerminalText($"Connected: {ns}/{pod}/{container}  ({shellPath})" + Environment.NewLine);
+            SetStatus($"Connected pod shell to {pod}/{container}.");
+
+            var exitCode = await session.ReceiveAsync(text => Dispatch(() =>
+            {
+                if (ReferenceEquals(_podShellCts, cts))
+                    AppendPodTerminalText(text);
+            }), cts.Token);
+            if (ReferenceEquals(_podShellCts, cts))
+            {
+                AppendPodTerminalText(Environment.NewLine + $"[session ended: exit {exitCode}]" + Environment.NewLine);
+                SetStatus($"Pod shell disconnected (exit {exitCode}).");
+            }
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
         }
         catch (Exception ex)
         {
-            AppendPodTerminalText(Environment.NewLine + $"[pod shell error] {ex.Message}" + Environment.NewLine);
-            SetStatus("Pod shell failed.");
+            if (ReferenceEquals(_podShellCts, cts))
+            {
+                AppendPodTerminalText(Environment.NewLine + $"[pod shell error] {ex.Message}" + Environment.NewLine);
+                SetStatus("Pod shell failed.");
+            }
         }
         finally
         {
-            process.Dispose();
-            if (ReferenceEquals(_podShellProcess, process))
-                _podShellProcess = null;
-
-            _podShellCts?.Cancel();
-            _podShellCts?.Dispose();
-            _podShellCts = null;
-
-            RunShellBtn.IsEnabled = true;
-            StopShellBtn.IsEnabled = false;
-            PodTerminalBox.IsReadOnly = true;
-            _podTerminalInputStart = PodTerminalBox.Text.Length;
+            session?.Dispose();
+            if (ReferenceEquals(_podShellCts, cts))
+            {
+                _podShellSession = null;
+                _podShellCts = null;
+                RunShellBtn.IsEnabled = true;
+                StopShellBtn.IsEnabled = false;
+                PodTerminalBox.IsReadOnly = true;
+                _podTerminalInputStart = PodTerminalBox.Text.Length;
+            }
+            cts.Dispose();
         }
     }
 
@@ -1269,96 +1257,26 @@ public partial class MainWindow : Window
         SetStatus("Pod terminal cleared.");
     }
 
-    private ProcessStartInfo BuildInteractivePodShellStartInfo(
-        ClusterItem cluster,
-        string ns,
-        string pod,
-        string container,
-        string shellPath)
-    {
-        var psi = new ProcessStartInfo
-        {
-            FileName = "kubectl",
-            UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true
-        };
-
-        psi.ArgumentList.Add("--kubeconfig");
-        psi.ArgumentList.Add(cluster.KubeconfigPath);
-        psi.ArgumentList.Add("--context");
-        psi.ArgumentList.Add(cluster.ContextName);
-        psi.ArgumentList.Add("-n");
-        psi.ArgumentList.Add(ns);
-        psi.ArgumentList.Add("exec");
-        psi.ArgumentList.Add("-i");
-        psi.ArgumentList.Add(pod);
-        psi.ArgumentList.Add("-c");
-        psi.ArgumentList.Add(container);
-        psi.ArgumentList.Add("--");
-        psi.ArgumentList.Add(shellPath);
-        psi.ArgumentList.Add("-i");
-
-        return psi;
-    }
-
-    private async Task PumpPodShellOutputAsync(StreamReader reader, CancellationToken ct)
-    {
-        var buffer = new char[256];
-
-        try
-        {
-            while (!ct.IsCancellationRequested)
-            {
-                var read = await reader.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
-                if (read <= 0) break;
-                AppendPodTerminalText(new string(buffer, 0, read));
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            // session is being stopped
-        }
-        catch (Exception ex)
-        {
-            AppendPodTerminalText(Environment.NewLine + $"[read error] {ex.Message}" + Environment.NewLine);
-        }
-    }
-
     private void StopPodShellProcess()
     {
-        _podShellCts?.Cancel();
-
-        var process = _podShellProcess;
-        if (process is null)
+        var cts = _podShellCts;
+        if (cts is null)
             return;
-
-        try
-        {
-            if (!process.HasExited)
-                process.Kill(entireProcessTree: true);
-        }
-        catch (Exception ex)
-        {
-            AppendPodTerminalText(Environment.NewLine + $"[stop error] {ex.Message}" + Environment.NewLine);
-        }
-        finally
-        {
-            if (ReferenceEquals(_podShellProcess, process))
-                _podShellProcess = null;
-
-            RunShellBtn.IsEnabled = true;
-            StopShellBtn.IsEnabled = false;
-            PodTerminalBox.IsReadOnly = true;
-            _podTerminalInputStart = PodTerminalBox.Text.Length;
-        }
+        _podShellCts = null;
+        cts.Cancel();
+        _podShellSession?.Dispose();
+        _podShellSession = null;
+        RunShellBtn.IsEnabled = true;
+        StopShellBtn.IsEnabled = false;
+        PodTerminalBox.IsReadOnly = true;
+        _podTerminalInputStart = PodTerminalBox.Text.Length;
     }
 
-    private void PodTerminalBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    private async void PodTerminalBox_PreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (_podShellProcess is null || _podShellProcess.HasExited)
+        var session = _podShellSession;
+        var cts = _podShellCts;
+        if (session is null || cts is null)
         {
             e.Handled = true;
             return;
@@ -1373,10 +1291,16 @@ public partial class MainWindow : Window
             e.Handled = true;
             try
             {
-                _podShellProcess.StandardInput.Write("\x3");
-                _podShellProcess.StandardInput.Flush();
+                await session.SendAsync("\x3", cts.Token);
             }
-            catch { }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                if (ReferenceEquals(_podShellCts, cts))
+                    AppendPodTerminalText($"[write error] {ex.Message}" + Environment.NewLine);
+            }
             return;
         }
 
@@ -1388,22 +1312,21 @@ public partial class MainWindow : Window
                 ? current[_podTerminalInputStart..]
                 : string.Empty;
 
-            // Remove local typed echo so the command appears only once when the remote shell echoes it.
-            if (current.Length >= _podTerminalInputStart)
-            {
-                PodTerminalBox.Text = current[.._podTerminalInputStart];
-                PodTerminalBox.CaretIndex = PodTerminalBox.Text.Length;
-            }
+            PodTerminalBox.CaretIndex = PodTerminalBox.Text.Length;
+            PodTerminalBox.AppendText(Environment.NewLine);
+            _podTerminalInputStart = PodTerminalBox.Text.Length;
 
             try
             {
-                _podShellProcess.StandardInput.Write(command);
-                _podShellProcess.StandardInput.Write("\n");
-                _podShellProcess.StandardInput.Flush();
+                await session.SendAsync(command + "\n", cts.Token);
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
+            {
             }
             catch (Exception ex)
             {
-                AppendPodTerminalText($"[write error] {ex.Message}" + Environment.NewLine);
+                if (ReferenceEquals(_podShellCts, cts))
+                    AppendPodTerminalText($"[write error] {ex.Message}" + Environment.NewLine);
             }
 
             return;
@@ -1430,7 +1353,7 @@ public partial class MainWindow : Window
 
     private void PodTerminalBox_PreviewTextInput(object sender, TextCompositionEventArgs e)
     {
-        if (_podShellProcess is null || _podShellProcess.HasExited)
+        if (_podShellSession is null)
         {
             e.Handled = true;
             return;
@@ -1468,10 +1391,17 @@ public partial class MainWindow : Window
     {
         Dispatch(() =>
         {
-            PodTerminalBox.AppendText(text);
-            PodTerminalBox.CaretIndex = PodTerminalBox.Text.Length;
+            var selectionStart = PodTerminalBox.SelectionStart;
+            var selectionLength = PodTerminalBox.SelectionLength;
+            var oldLength = PodTerminalBox.Text.Length;
+            PodTerminalBox.Select(_podTerminalInputStart, 0);
+            PodTerminalBox.SelectedText = text;
+            var insertedLength = PodTerminalBox.Text.Length - oldLength;
+            if (selectionStart >= _podTerminalInputStart)
+                selectionStart += insertedLength;
+            _podTerminalInputStart += insertedLength;
+            PodTerminalBox.Select(selectionStart, selectionLength);
             PodTerminalBox.ScrollToEnd();
-            _podTerminalInputStart = PodTerminalBox.Text.Length;
         });
     }
 }

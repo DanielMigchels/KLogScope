@@ -1,8 +1,8 @@
 using System.IO;
-using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using k8s;
 using k8s.Autorest;
 using k8s.KubeConfigModels;
@@ -381,68 +381,49 @@ public class KubernetesService
     }
 
     public async Task RestartDeploymentAsync(
-        string kubeconfigPath,
-        string contextName,
         string ns,
         string deploymentName,
         CancellationToken ct = default)
     {
-        var args = new[]
-        {
-            "rollout",
-            "restart",
-            "deployment",
-            deploymentName,
-            "--namespace",
-            ns
-        };
+        EnsureConnected();
+        var client = _client!;
+        var deployment = await client.AppsV1.ReadNamespacedDeploymentAsync(deploymentName, ns, cancellationToken: ct);
+        if (deployment.Spec?.Paused == true)
+            throw new InvalidOperationException("Cannot restart a paused deployment. Resume it first.");
+        if (string.IsNullOrEmpty(deployment.Metadata?.ResourceVersion))
+            throw new InvalidDataException("Deployment has no resource version.");
 
-        await RunKubectlAsync(kubeconfigPath, contextName, args, ct);
+        var patch = JsonSerializer.Serialize(new
+        {
+            metadata = new { resourceVersion = deployment.Metadata.ResourceVersion },
+            spec = new
+            {
+                template = new
+                {
+                    metadata = new
+                    {
+                        annotations = new Dictionary<string, string>
+                        {
+                            ["kubectl.kubernetes.io/restartedAt"] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture)
+                        }
+                    }
+                }
+            }
+        });
+        await client.AppsV1.PatchNamespacedDeploymentAsync(
+            new V1Patch(patch, V1Patch.PatchType.StrategicMergePatch), deploymentName, ns, cancellationToken: ct);
     }
 
-    private static async Task RunKubectlAsync(
-        string kubeconfigPath,
-        string contextName,
-        IEnumerable<string> kubectlArgs,
-        CancellationToken ct)
+    public async Task<PodShellSession> OpenPodShellAsync(
+        string ns, string pod, string container, string shell, CancellationToken ct = default)
     {
-        var psi = new ProcessStartInfo
-        {
-            FileName = "kubectl",
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true
-        };
-
-        psi.ArgumentList.Add("--kubeconfig");
-        psi.ArgumentList.Add(kubeconfigPath);
-        psi.ArgumentList.Add("--context");
-        psi.ArgumentList.Add(contextName);
-
-        foreach (var arg in kubectlArgs)
-            psi.ArgumentList.Add(arg);
-
-        using var process = new Process { StartInfo = psi };
-
-        if (!process.Start())
-            throw new InvalidOperationException("Failed to start kubectl process.");
-
-        var stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
-        var stderrTask = process.StandardError.ReadToEndAsync(ct);
-
-        await process.WaitForExitAsync(ct);
-
-        var stdout = await stdoutTask;
-        var stderr = await stderrTask;
-
-        if (process.ExitCode != 0)
-        {
-            var reason = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
-            throw new InvalidOperationException(string.IsNullOrWhiteSpace(reason)
-                ? $"kubectl exited with code {process.ExitCode}."
-                : reason.Trim());
-        }
+        EnsureConnected();
+        var socket = await _client!.WebSocketNamespacedPodExecAsync(
+            pod, ns, new[] { shell, "-i" }, container,
+            stderr: true, stdin: true, stdout: true, tty: false,
+            webSocketSubProtocol: WebSocketProtocol.V4BinaryWebsocketProtocol,
+            cancellationToken: ct);
+        return new PodShellSession(socket);
     }
 
     private void EnsureConnected()
