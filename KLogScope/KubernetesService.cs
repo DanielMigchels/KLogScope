@@ -11,6 +11,7 @@ namespace KubeLogViewer;
 /// <summary>Represents a single context entry shown in the cluster ComboBox.</summary>
 public record ClusterItem(string DisplayName, string KubeconfigPath, string ContextName)
 {
+    public string? ServerAddress { get; init; }
     public override string ToString() => DisplayName;
 }
 
@@ -46,25 +47,61 @@ public class KubernetesService
     }
 
     /// <summary>Parse a kubeconfig file and return all its named contexts.</summary>
-    public static List<ClusterItem> GetContexts(string kubeconfigPath)
+    public static List<ClusterItem> GetContexts(
+        string kubeconfigPath, string? displayName = null,
+        IReadOnlyDictionary<string, string>? contextNames = null, string? originalPath = null)
     {
         var items    = new List<ClusterItem>();
-        var fileName = Path.GetFileName(kubeconfigPath);
         try
         {
             var raw = KubernetesClientConfiguration.LoadKubeConfig(new FileInfo(kubeconfigPath));
             if (raw.Contexts is null) return items;
 
-            foreach (var ctx in raw.Contexts)
-            {
-                var display = raw.Contexts.Count() > 1
-                    ? $"{ctx.Name}  ({fileName})"
-                    : ctx.Name;
-                items.Add(new ClusterItem(display, kubeconfigPath, ctx.Name));
-            }
+            return FormatContexts(kubeconfigPath, raw.Contexts, raw.Clusters,
+                displayName, contextNames, originalPath);
         }
         catch { /* Invalid/inaccessible kubeconfig – skip */ }
         return items;
+    }
+
+    public static List<ClusterItem> GetContextsFromText(
+        string text, string kubeconfigPath, string? displayName = null,
+        IReadOnlyDictionary<string, string>? contextNames = null, string? originalPath = null)
+    {
+        using var stream = new MemoryStream(Encoding.UTF8.GetBytes(text));
+        var config = KubernetesClientConfiguration.LoadKubeConfig(stream);
+        if (config == null)
+            throw new InvalidDataException("The kubeconfig is empty.");
+        var contexts = config.Contexts?.ToList() ?? new List<Context>();
+        if (contexts.Any(ctx => ctx == null || string.IsNullOrWhiteSpace(ctx.Name) ||
+                                ctx.ContextDetails == null || string.IsNullOrWhiteSpace(ctx.ContextDetails.Cluster)) ||
+            contexts.Select(ctx => ctx.Name).Distinct(StringComparer.Ordinal).Count() != contexts.Count)
+            throw new InvalidDataException("The kubeconfig contains invalid contexts.");
+        return FormatContexts(kubeconfigPath, contexts, config.Clusters, displayName, contextNames, originalPath);
+    }
+
+    private static List<ClusterItem> FormatContexts(
+        string path, IEnumerable<Context> contexts, IEnumerable<Cluster>? clusters, string? displayName,
+        IReadOnlyDictionary<string, string>? aliases, string? originalPath)
+    {
+        var contextList = contexts.ToList();
+        var clusterList = clusters?.ToList();
+        var fileName = Path.GetFileName(string.IsNullOrEmpty(originalPath) ? path : originalPath);
+        var configName = string.IsNullOrWhiteSpace(displayName) ? fileName : displayName;
+        return contextList.Select(context =>
+        {
+            var name = context.Name;
+            var display = aliases != null && aliases.TryGetValue(name, out var alias) &&
+                          !string.IsNullOrWhiteSpace(alias)
+                ? alias
+                : contextList.Count > 1 || !string.Equals(configName, fileName, StringComparison.OrdinalIgnoreCase)
+                    ? $"{name}  ({configName})"
+                    : name;
+            var clusterName = context.ContextDetails?.Cluster;
+            var server = string.IsNullOrEmpty(clusterName) ? null :
+                clusterList?.FirstOrDefault(cluster => cluster?.Name == clusterName)?.ClusterEndpoint?.Server;
+            return new ClusterItem(display, path, name) { ServerAddress = server };
+        }).ToList();
     }
 
     // ─── Core API ────────────────────────────────────────────────────────────

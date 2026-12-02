@@ -25,14 +25,8 @@
                 <ComboBox x:Name="ClusterComboBox" Width="280" VerticalAlignment="Center"
                           DisplayMemberPath="DisplayName"
                           SelectionChanged="ClusterComboBox_SelectionChanged"/>
-                <Button Content="Import OpenLens" Margin="10,0,4,0" Padding="8,3"
-                        Click="ImportOpenLens_Click"
-                        ToolTip="Scan well-known locations for OpenLens / Lens kubeconfigs"/>
-                <Button Content="Add Kubeconfig…" Margin="0,0,4,0" Padding="8,3"
-                        Click="AddKubeconfig_Click"/>
-                <Button Content="Remove" Padding="8,3"
-                        Click="RemoveCluster_Click"
-                        ToolTip="Remove the selected kubeconfig from the list"/>
+                <Button Content="Manage kubeconfigs…" Margin="10,0,0,0" Padding="8,3"
+                        Click="ManageKubeconfigs_Click"/>
             </StackPanel>
         </Border>
 

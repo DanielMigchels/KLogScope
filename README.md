@@ -19,6 +19,9 @@ Download the latest release from the [Releases](https://github.com/DanielMigchel
 ## Settings
 
 Settings are stored in `%APPDATA%\KubeLogViewer\settings.json`. Delete the file to reset to defaults.
+Use **Manage kubeconfigs** to search, view, rename, remove or restore individual clusters. The details show the API server address configured for each context. Adding a file or importing OpenLens creates a local snapshot under `%APPDATA%\KubeLogViewer\kubeconfigs`; existing registered files are imported on startup. The original kubeconfig is not used afterward and changes to it are not synced. Use **Replace file** to import an updated copy. Relative certificate, key, token-file and executable paths are resolved against the original file's directory; referenced files and credential plugins may still be needed. For pasted text, relative paths are resolved against the local snapshot directory.
+
+Snapshots can contain credentials. Removing a cluster hides its context in KLogScope and can be undone; removing a whole kubeconfig unregisters it but leaves both the original and the local snapshot files on disk.
 
 ## Dependencies
 

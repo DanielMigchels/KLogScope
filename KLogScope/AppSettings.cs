@@ -5,6 +5,10 @@ namespace KubeLogViewer;
 public class AppSettings
 {
     public List<string> KubeconfigPaths { get; set; } = new();
+    public Dictionary<string, string> KubeconfigNames { get; set; } = new();
+    public Dictionary<string, Dictionary<string, string>> ContextNames { get; set; } = new();
+    public Dictionary<string, string> KubeconfigOrigins { get; set; } = new();
+    public Dictionary<string, List<string>> HiddenContexts { get; set; } = new();
     public string? LastKubeconfigPath   { get; set; }
     public string? LastContext          { get; set; }
     public string? LastNamespace        { get; set; }

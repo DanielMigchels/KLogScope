@@ -97,6 +97,21 @@ public partial class MainWindow : Window
     private void Window_Loaded(object sender, RoutedEventArgs e)
     {
         _settings = SettingsService.Load();
+        _settings.KubeconfigOrigins = new Dictionary<string, string>(_settings.KubeconfigOrigins, StringComparer.OrdinalIgnoreCase);
+        _settings.HiddenContexts = new Dictionary<string, List<string>>(_settings.HiddenContexts, StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var failed = KubeconfigSnapshotService.MigrateLegacyPaths(_settings);
+            if (failed.Count > 0)
+                MessageBox.Show(this,
+                    $"These kubeconfigs could not be imported and will not be used until replaced:\n\n{string.Join("\n", failed)}",
+                    "Kubeconfig import", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            MessageBox.Show(this, $"Could not save kubeconfig snapshots: {ex.Message}\n\nOriginal files will not be used.",
+                "Kubeconfig import", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
         ApplyWindowBounds();
 
         LogView.ItemsSource = _displayLines;
@@ -199,8 +214,15 @@ public partial class MainWindow : Window
 
         foreach (var path in _settings.KubeconfigPaths)
         {
-            foreach (var item in KubernetesService.GetContexts(path))
+            if (!_settings.KubeconfigOrigins.TryGetValue(path, out var origin)) continue;
+            _settings.KubeconfigNames.TryGetValue(path, out var displayName);
+            _settings.ContextNames.TryGetValue(path, out var contextNames);
+            _settings.HiddenContexts.TryGetValue(path, out var hidden);
+            foreach (var item in KubernetesService.GetContexts(path, displayName, contextNames, origin))
+            {
+                if (hidden != null && hidden.Contains(item.ContextName, StringComparer.Ordinal)) continue;
                 ClusterComboBox.Items.Add(item);
+            }
         }
 
         // Re-select the same item if it is still present
@@ -218,78 +240,86 @@ public partial class MainWindow : Window
         }
     }
 
-    private void ImportOpenLens_Click(object sender, RoutedEventArgs e)
+    private void ManageKubeconfigs_Click(object sender, RoutedEventArgs e)
     {
-        var found = OpenLensDiscovery.DiscoverKubeconfigPaths();
-        int added = 0;
-        foreach (var path in found)
+        var selectedBefore = ClusterComboBox.SelectedItem as ClusterItem;
+        var oldPaths = _settings.KubeconfigPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var manager = new KubeconfigManagerWindow(_settings, selectedBefore) { Owner = this };
+        if (manager.ShowDialog() != true) return;
+
+        var oldConfigPaths = _settings.KubeconfigPaths;
+        var oldNames = _settings.KubeconfigNames;
+        var oldContextNames = _settings.ContextNames;
+        var oldOrigins = _settings.KubeconfigOrigins;
+        var oldHiddenContexts = _settings.HiddenContexts;
+        var oldLastPath = _settings.LastKubeconfigPath;
+        var oldLastContext = _settings.LastContext;
+        var selectedRemoved = selectedBefore != null &&
+            (!manager.KubeconfigPaths.Contains(selectedBefore.KubeconfigPath, StringComparer.OrdinalIgnoreCase) ||
+             (manager.HiddenContexts.TryGetValue(selectedBefore.KubeconfigPath, out var hidden) &&
+              hidden.Contains(selectedBefore.ContextName, StringComparer.Ordinal)));
+        var createdFiles = new List<string>();
+        try
         {
-            if (!_settings.KubeconfigPaths.Contains(path))
+            foreach (var (path, content) in manager.NewConfigs)
             {
-                _settings.KubeconfigPaths.Add(path);
-                added++;
+                KubeconfigSnapshotService.WriteNew(path, content);
+                createdFiles.Add(path);
             }
+            _settings.KubeconfigPaths = manager.KubeconfigPaths.ToList();
+            _settings.KubeconfigNames = new Dictionary<string, string>(manager.KubeconfigNames, StringComparer.OrdinalIgnoreCase);
+            _settings.ContextNames = new Dictionary<string, Dictionary<string, string>>(manager.ContextNames, StringComparer.OrdinalIgnoreCase);
+            _settings.KubeconfigOrigins = new Dictionary<string, string>(manager.KubeconfigOrigins, StringComparer.OrdinalIgnoreCase);
+            _settings.HiddenContexts = new Dictionary<string, List<string>>(manager.HiddenContexts, StringComparer.OrdinalIgnoreCase);
+            if (selectedRemoved)
+            {
+                _settings.LastKubeconfigPath = null;
+                _settings.LastContext = null;
+            }
+            SettingsService.SaveOrThrow(_settings);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _settings.KubeconfigPaths = oldConfigPaths;
+            _settings.KubeconfigNames = oldNames;
+            _settings.ContextNames = oldContextNames;
+            _settings.KubeconfigOrigins = oldOrigins;
+            _settings.HiddenContexts = oldHiddenContexts;
+            _settings.LastKubeconfigPath = oldLastPath;
+            _settings.LastContext = oldLastContext;
+            var cleanupErrors = new List<string>();
+            foreach (var path in createdFiles)
+            {
+                try { File.Delete(path); }
+                catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException)
+                {
+                    cleanupErrors.Add(path);
+                }
+            }
+            var cleanupMessage = cleanupErrors.Count == 0 ? "" :
+                $"\n\nCould not remove these newly created files:\n{string.Join("\n", cleanupErrors)}";
+            MessageBox.Show(this, $"Could not save kubeconfig changes: {ex.Message}{cleanupMessage}",
+                "Manage kubeconfigs", MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
         }
 
-        if (added > 0)
+        if (selectedRemoved)
         {
-            SettingsService.Save(_settings);
-            RefreshClusterList();
-            SetStatus($"Imported {added} kubeconfig(s).");
+            StopStream();
+            StopPodShellProcess();
+            ClearLogs();
+            NamespaceList.Items.Clear();
+            PodList.Items.Clear();
+            ContainerList.Items.Clear();
+            ResetNodeStatsDashboard();
+            ConnStatusText.Text = "Not connected";
         }
-        else
-        {
-            var scanned = string.Join("\n  ", found.DefaultIfEmpty("(none found)"));
-            MessageBox.Show(
-                $"No new kubeconfigs found.\n\nLocations checked:\n  {scanned}",
-                "Import OpenLens Clusters",
-                MessageBoxButton.OK,
-                MessageBoxImage.Information);
-        }
-    }
 
-    private void AddKubeconfig_Click(object sender, RoutedEventArgs e)
-    {
-        var dlg = new Microsoft.Win32.OpenFileDialog
-        {
-            Title  = "Select Kubeconfig file",
-            Filter = "All files (*.*)|*.*",
-            InitialDirectory = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".kube")
-        };
-
-        if (dlg.ShowDialog() != true) return;
-
-        if (!_settings.KubeconfigPaths.Contains(dlg.FileName))
-        {
-            _settings.KubeconfigPaths.Add(dlg.FileName);
-            SettingsService.Save(_settings);
-            RefreshClusterList();
-            SetStatus($"Added: {Path.GetFileName(dlg.FileName)}");
-        }
-        else
-        {
-            SetStatus("Kubeconfig already in list.");
-        }
-    }
-
-    private void RemoveCluster_Click(object sender, RoutedEventArgs e)
-    {
-        if (ClusterComboBox.SelectedItem is not ClusterItem item) return;
-
-        // Remove the kubeconfig path entirely (removes all contexts from that file)
-        _settings.KubeconfigPaths.Remove(item.KubeconfigPath);
-        SettingsService.Save(_settings);
-
-        StopStream();
-        StopPodShellProcess();
-        ClearLogs();
-        NamespaceList.Items.Clear();
-        PodList.Items.Clear();
-        ContainerList.Items.Clear();
-        ResetNodeStatsDashboard();
         RefreshClusterList();
-        ConnStatusText.Text = "Not connected";
+        var added = _settings.KubeconfigPaths.Count(path => !oldPaths.Contains(path));
+        SetStatus(added > 0
+            ? $"Added {added} kubeconfig(s)."
+            : "Kubeconfig list updated.");
     }
 
     // ─── Node stats dashboard ───────────────────────────────────────────────
